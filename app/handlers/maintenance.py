@@ -15,7 +15,8 @@ from app.database.db import get_session
 from app.database.models import User
 from app.services.economy_report import short
 from app.services.maintenance import (
-    MaintenanceError, apply_ledger_fix, plan_ledger_fix, plan_legacy_payout, run_legacy_payout,
+    MaintenanceError, apply_ledger_fix, plan_full_reset, plan_ledger_fix, plan_legacy_payout,
+    run_full_reset, run_legacy_payout,
 )
 from app.utils.html_esc import esc
 
@@ -134,5 +135,50 @@ async def giftpayout_run(callback: CallbackQuery):
     await callback.message.edit_text(
         f"<b>Payout done</b>\n{plan.n_owned} gifts taken · {len(plan.refunds)} players paid {short(plan.total_refund)}\n"
         f"{plan.n_stock} unsold archived. Old emoji ids saved."
+    )
+    await callback.answer("Done")
+
+
+# ------------------------------------------------------------------ full reset
+
+@router.message(Command("resetall"), F.chat.type.in_({"group", "supergroup"}))
+async def resetall(message: Message):
+    if not _is_owner(message.from_user.id):
+        return
+    async with get_session() as session:
+        plan = await plan_full_reset(session)
+    lines = [
+        "<b>Full reset · preview</b>",
+        f"{plan.n_wallets} wallets · now {short(plan.total_balance)} total",
+        f"Everyone goes to <b>{short(plan.new_balance)}</b>",
+        f"{plan.n_gifts} gifts ({plan.n_gift_players} players) go back to /shop",
+        f"Badges cleared: {plan.n_equipped} · /list offers cancelled: {plan.n_listings}",
+        f"Open challenges cancelled: {plan.n_challenges} · highlow runs: {plan.n_highlow}",
+        f"Streak badges stay: {plan.n_badges_kept}",
+        "Stats, streaks and stock are not touched.",
+        "",
+        "Make a Neon branch first.",
+    ]
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Reset now (cannot undo)", callback_data=f"rall:{plan.token}")
+    ]])
+    await message.reply("\n".join(lines), reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("rall:"))
+async def resetall_run(callback: CallbackQuery):
+    if not _is_owner(callback.from_user.id):
+        await callback.answer()
+        return
+    token = callback.data.split(":", 1)[1]
+    try:
+        async with get_session() as session:
+            plan = await run_full_reset(session, token)
+    except MaintenanceError as e:
+        await callback.answer(str(e), show_alert=True)
+        return
+    await callback.message.edit_text(
+        f"<b>Reset done</b>\n{plan.n_wallets} wallets → {short(plan.new_balance)}\n"
+        f"{plan.n_gifts} gifts back in /shop · {plan.n_listings} offers cancelled."
     )
     await callback.answer("Done")

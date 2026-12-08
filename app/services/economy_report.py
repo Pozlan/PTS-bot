@@ -54,6 +54,8 @@ def classify(kind: str, amount: int, is_house: bool) -> tuple[str, str]:
         return CREATED, "starting balances"
     if kind == rules.KIND_LEDGER_FIX:
         return (CREATED if amount > 0 else REMOVED), "ledger correction"
+    if kind == rules.KIND_RESET:
+        return (CREATED if amount > 0 else REMOVED), "balance reset"
     return OTHER, kind
 
 

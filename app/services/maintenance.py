@@ -18,7 +18,9 @@ from dataclasses import dataclass, field
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database.models import Gift, LegacyGift, PlayerState, Transaction
+from app.database.models import (
+    Challenge, Gift, GiftEvent, GiftListing, HighLowRun, LegacyGift, PlayerState, Transaction,
+)
 from app.config import ECONOMY
 from app.services import gift_rules as rules
 from app.services.economy import GLOBAL_ID, adjust_balance, get_or_create_state
@@ -248,4 +250,119 @@ async def run_legacy_payout(session: AsyncSession, token: str) -> PayoutPlan:
             session, state, amount, rules.KIND_LEGACY_REFUND,
             ref=f"old gifts x{plan.counts[uid]} (half of worth)", group_id=GLOBAL_ID,
         )
+    return plan
+
+
+# --------------------------------------------------------------- full reset
+
+@dataclass
+class ResetPlan:
+    new_balance: int = 0
+    n_wallets: int = 0
+    total_balance: int = 0
+    n_gifts: int = 0            # owned shop gifts that go back to the shop
+    n_gift_players: int = 0
+    n_equipped: int = 0
+    n_listings: int = 0         # active /list offers that get cancelled
+    n_challenges: int = 0       # open pvp challenges that get cancelled
+    n_highlow: int = 0          # unfinished highlow runs that get cancelled
+    n_badges_kept: int = 0      # streak badges (stay with players)
+    token: str = ""
+
+
+async def _returnable_gifts(session: AsyncSession) -> list:
+    """Owned gifts that go back to the shop. Streak badges are earned, so
+    they stay (category 'streak' or soulbound)."""
+    rows = list((await session.execute(
+        select(Gift).where(Gift.owner_user_id.is_not(None), Gift.category != "streak")
+    )).scalars())
+    return [g for g in rows if not g.soulbound]
+
+
+async def plan_full_reset(session: AsyncSession, new_balance: int | None = None) -> ResetPlan:
+    new_balance = ECONOMY.STARTING_BALANCE if new_balance is None else new_balance
+    gifts = await _returnable_gifts(session)
+    ids = [g.id for g in gifts]
+    n_wallets, total = (await session.execute(
+        select(func.count(PlayerState.id), func.coalesce(func.sum(PlayerState.balance), 0))
+        .where(PlayerState.group_id == GLOBAL_ID)
+    )).one()
+    n_equipped = 0
+    if ids:
+        n_equipped = int((await session.execute(
+            select(func.count(PlayerState.id)).where(PlayerState.equipped_gift_id.in_(ids))
+        )).scalar() or 0)
+    n_listings = int((await session.execute(
+        select(func.count(GiftListing.id)).where(GiftListing.status == "active")
+    )).scalar() or 0)
+    n_challenges = int((await session.execute(
+        select(func.count(Challenge.id)).where(Challenge.status.in_(("pending", "accepted")))
+    )).scalar() or 0)
+    n_highlow = int((await session.execute(
+        select(func.count(HighLowRun.id)).where(HighLowRun.status == "active")
+    )).scalar() or 0)
+    n_badges = int((await session.execute(
+        select(func.count(Gift.id)).where(Gift.owner_user_id.is_not(None), Gift.category == "streak")
+    )).scalar() or 0)
+    plan = ResetPlan(
+        new_balance=new_balance, n_wallets=int(n_wallets), total_balance=int(total),
+        n_gifts=len(gifts), n_gift_players=len({g.owner_user_id for g in gifts}),
+        n_equipped=n_equipped, n_listings=n_listings, n_challenges=n_challenges,
+        n_highlow=n_highlow, n_badges_kept=n_badges,
+    )
+    plan.token = make_token("rs", new_balance, plan.n_wallets, plan.total_balance, plan.n_gifts, n_listings)
+    return plan
+
+
+async def run_full_reset(session: AsyncSession, token: str, new_balance: int | None = None) -> ResetPlan:
+    """Everyone's balance -> new_balance, every owned shop gift -> back to the
+    shop. One database transaction: all of it happens or none of it does.
+    Streak badges, stats, streaks and unsold stock are not touched."""
+    new_balance = ECONOMY.STARTING_BALANCE if new_balance is None else new_balance
+    # lock every wallet first, THEN measure, so two clicks cannot both run
+    states = list((await session.execute(
+        select(PlayerState).where(PlayerState.group_id == GLOBAL_ID).with_for_update()
+    )).scalars())
+    plan = await plan_full_reset(session, new_balance)
+    if plan.token != token:
+        raise MaintenanceError("numbers changed since the preview, run the command again")
+
+    now = utcnow()
+    gifts = await _returnable_gifts(session)
+    ids = [g.id for g in gifts]
+
+    # 1) gifts back to the shop (same row, same price, owner removed)
+    if ids:
+        await session.execute(update(PlayerState).where(PlayerState.equipped_gift_id.in_(ids)).values(equipped_gift_id=None))
+        result = await session.execute(
+            update(Gift).where(Gift.id.in_(ids), Gift.owner_user_id.is_not(None))
+            .values(owner_user_id=None, purchased_at=None)
+        )
+        if result.rowcount != len(ids):
+            raise MaintenanceError("gifts changed while running, nothing was done")
+        for g in gifts:
+            session.add(GiftEvent(gift_id=g.id, kind="reset", from_user_id=g.owner_user_id, to_user_id=None, price=0, created_at=now))
+
+    # 2) close everything that holds PTS or a gift
+    await session.execute(
+        update(GiftListing).where(GiftListing.status == "active").values(status="cancelled", closed_at=now)
+    )
+    await session.execute(
+        update(Challenge).where(Challenge.status.in_(("pending", "accepted"))).values(status="cancelled")
+    )
+    await session.execute(
+        update(HighLowRun).where(HighLowRun.status == "active").values(status="cancelled")
+    )
+
+    # 3) balances: one ledger row per wallet that changed, so the ledger
+    #    still adds up to every wallet
+    for st in states:
+        diff = new_balance - int(st.balance)
+        if diff != 0:
+            session.add(Transaction(
+                group_id=GLOBAL_ID, user_id=st.user_id, kind=rules.KIND_RESET,
+                amount=diff, balance_after=new_balance, ref=f"full reset {now:%Y-%m-%d}",
+            ))
+        st.balance = new_balance
+        st.reserved = 0
     return plan

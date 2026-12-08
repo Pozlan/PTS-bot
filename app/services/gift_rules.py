@@ -36,6 +36,7 @@ KIND_MARKET_FEE = "market_fee"       # 10% fee, burned (removes PTS)
 KIND_GIFT_FEE = "gift_fee"           # 2m /gift fee, burned (removes PTS)
 KIND_START = "start"                 # starting balance given to a new wallet (creates PTS)
 KIND_LEDGER_FIX = "ledger_fix"       # one-time entry that records an unrecorded balance change
+KIND_RESET = "balance_reset"         # /resetall: wallet set back to the starting balance
 
 
 def limited_score(price: int) -> int:
